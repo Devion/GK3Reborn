@@ -33,6 +33,8 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
     private NeuralUplift _uplift;
     private nint _feature;
     private bool _refused;
+    private long _evaluated;
+    internal bool Applied => _evaluated > 0 && !_refused;
     private bool _fresh = true;
     private bool _disposed;
 
@@ -87,7 +89,7 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
             return null;
         }
 
-        if (runtimes?.Locate(UpscalerRuntimes.NgxRayReconstruction) is not { Length: > 0 } snippet)
+        if (runtimes?.Locate(UpscalerRuntimes.NgxNeuralRendering) is not { Length: > 0 } snippet)
         {
             return null;
         }
@@ -185,6 +187,10 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
 
         if (Ngx.Ok(result))
         {
+            if (++_evaluated == 1)
+            {
+                Log.Info($"DLSS NR: first successful evaluation of feature 18, {Describe()}");
+            }
             _fresh = false;
             return true;
         }
@@ -194,8 +200,8 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
         _refused = true;
 
         Log.Warning(
-            "WARNING GK3R3455: neural rendering: the network would not take the frame (" +
-            Ngx.Reason(result) + "); falling back to the picture as drawn.");
+            $"WARNING GK3R3455: neural rendering: evaluation failed 0x{result:X8} " +
+            Ngx.Reason(result) + ". Keeping DLSS.");
 
         return false;
     }
@@ -209,6 +215,7 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
         }
 
         _disposed = true;
+        Log.Info($"DLSS NR: successful evaluations of feature 18 = {_evaluated}");
 
         // The caller waits for the queue before disposing the pipeline, which is what makes
         // this safe: NGX frees the network's working memory here, and freeing memory a queue
@@ -282,7 +289,7 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
         flags |= 2;
 
         _parameters.Set("DLSS.Feature.Create.Flags"u8, flags);
-        _parameters.Set("DLSSNR.Hint.Render.Preset"u8, (uint)_uplift.Preset);
+        _parameters.Set("DLSSNR.Hint.Render.Preset"u8, (uint)Math.Max(1, _uplift.Preset));
 
         // One card. Both masks name the same node, which is what a single-adapter engine
         // means by them.
@@ -295,8 +302,7 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
         {
             _fresh = true;
 
-            Log.Info(
-                "DLSS: neural rendering is running (" + Describe() + ").");
+            Log.Info("DLSS NR: feature created (" + Describe() + ").");
 
             return true;
         }
@@ -305,8 +311,8 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
         _feature = 0;
 
         Log.Warning(
-            "WARNING GK3R3454: neural rendering: the network would not build (" +
-            Ngx.Reason(result) + "); the picture is drawn without it.");
+            $"WARNING GK3R3454: neural rendering: creation failed 0x{result:X8} " +
+            Ngx.Reason(result) + ". Keeping DLSS.");
 
         return false;
     }
@@ -382,9 +388,12 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
     /// <summary>What the network is asked to do to the frame, and what to make of it.</summary>
     private void Strengths(NgxParameters block, in StreamlineFrame frame)
     {
-        // The vectors are already in render-resolution pixels, which is the unit the network
-        // works in, so there is nothing to convert. This is the same fact the Streamline path
-        // states the other way round, where the scale turns pixels into a normalised space.
+        // Motion is in neural-input pixels. The post-RR pass has already rescaled
+        // the vectors into display pixels and removed the projection offset.
+        block.Set("Jitter.Offset.X"u8, frame.JitterPixels.X);
+        block.Set("Jitter.Offset.Y"u8, frame.JitterPixels.Y);
+        block.Set("DLSSNR.JitterOffsetX"u8, frame.JitterPixels.X);
+        block.Set("DLSSNR.JitterOffsetY"u8, frame.JitterPixels.Y);
         block.Set("DLSSNR.MVecScaleX"u8, 1f);
         block.Set("DLSSNR.MVecScaleY"u8, 1f);
 

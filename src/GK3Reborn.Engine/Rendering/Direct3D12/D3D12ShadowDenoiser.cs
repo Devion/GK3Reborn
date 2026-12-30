@@ -74,16 +74,19 @@ public sealed unsafe class D3D12ShadowDenoiser : IDisposable
     }
 
     /// <summary>The denoised fraction of the direct light that reaches each pixel.</summary>
-    public D3D12Texture Shadow => _channels[0].Result;
+    public D3D12Texture Shadow => Output(0);
 
     /// <summary>The denoised fraction of the hemisphere each pixel can see.</summary>
-    public D3D12Texture Occlusion => _channels[1].Result;
+    public D3D12Texture Occlusion => Output(1);
 
     /// <summary>
     /// The denoised fraction of the direct light that the things standing in the room —
     /// characters and props — leave alone.
     /// </summary>
-    public D3D12Texture DynamicShadow => _channels[2].Result;
+    public D3D12Texture DynamicShadow => Output(2);
+
+    private bool _useRaw;
+    private D3D12Texture Output(int index) => _useRaw ? _channels[index].Fraction : _channels[index].Result;
 
     /// <summary>Builds every stage and every target, for one viewport size.</summary>
     /// <param name="context">The device.</param>
@@ -289,6 +292,7 @@ public sealed unsafe class D3D12ShadowDenoiser : IDisposable
     /// <param name="motion">The frame's motion vectors.</param>
     /// <param name="radius">How far an occlusion ray looks.</param>
     /// <param name="samples">How many rays each pixel spends on each signal.</param>
+    /// <param name="reconstruct">Let DLSS reconstruct the unfiltered fractions.</param>
     public void Record(
         ID3D12GraphicsCommandList4* list,
         Camera camera,
@@ -296,7 +300,8 @@ public sealed unsafe class D3D12ShadowDenoiser : IDisposable
         D3D12Texture normal,
         D3D12Texture motion,
         float radius,
-        int samples)
+        int samples,
+        bool reconstruct = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(list);
@@ -378,6 +383,21 @@ public sealed unsafe class D3D12ShadowDenoiser : IDisposable
             1);
 
         D3D12Context.Barrier(list, null);
+
+        // RR denoises the composed image. Supply the actual ray fractions instead
+        // of a second temporal filter's output. Keep varying the ray seed.
+        _useRaw = reconstruct;
+        if (_useRaw)
+        {
+            foreach (Channel channel in _channels)
+            {
+                channel.Fraction.Transition(list, ResourceStates.AllShaderResource);
+            }
+
+            _frame++;
+            _first = true;
+            return;
+        }
 
         // --- the filter ---
         //

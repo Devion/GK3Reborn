@@ -17,6 +17,8 @@ public sealed unsafe class D3D12DlssUpscaler : IDisposable
     private readonly int _preset;
     private readonly bool _highDynamicRange;
     private readonly bool _rayReconstruction;
+    internal bool Reconstructing => _rayReconstruction;
+    private long _rrFrames;
     private bool _disposed;
 
     private D3D12DlssUpscaler(
@@ -72,14 +74,8 @@ public sealed unsafe class D3D12DlssUpscaler : IDisposable
             return null;
         }
 
-        // Whether a traced picture is needed depends on which denoising plugin loaded. The
-        // documented feature wants normals, roughness and albedo and has nothing to do
-        // without them; neural rendering asks for colour, depth and motion, which this engine
-        // draws whether or not it traced anything.
-        // Ray reconstruction only. The neural uplift used to be run from here too, and that
-        // was the wrong place for it: it reworks a finished picture and wants one that has
-        // been tone-mapped, where this stage hands over linear light with lamps and windows
-        // hundreds of times over one. It runs in the renderer now, after the tone map.
+        // Streamline owns only the temporal upscaler here. With traced inputs it
+        // can reconstruct the picture before the separate NGX neural pass.
         bool reconstruction = !streamline.NeuralRenderingLoaded &&
                               plan.RayReconstruction &&
                               streamline.CanReconstruct(plan.Quality) &&
@@ -155,7 +151,13 @@ public sealed unsafe class D3D12DlssUpscaler : IDisposable
             Output = Surface(output),
         };
 
-        return _streamline.Evaluate((nint)list, described, _rayReconstruction);
+        bool accepted = _streamline.Evaluate((nint)list, described, _rayReconstruction);
+        if (accepted && _rayReconstruction && ++_rrFrames == 1)
+        {
+            Log.Info($"DLSS RR: first successful evaluation of feature 1001, seven tagged inputs/outputs, {Describe()}");
+        }
+
+        return accepted;
     }
 
     /// <inheritdoc/>
@@ -167,11 +169,15 @@ public sealed unsafe class D3D12DlssUpscaler : IDisposable
         }
 
         _disposed = true;
+        if (_rayReconstruction)
+        {
+            Log.Info($"DLSS RR: successful evaluations of feature 1001 = {_rrFrames}");
+        }
         _streamline.ReleaseDlss();
     }
 
     /// <summary>Says what a texture is in the terms Streamline asks for.</summary>
-    private static UpscaleSurface Surface(D3D12Texture texture) => new(
+    internal static UpscaleSurface Surface(D3D12Texture texture) => new(
         (nint)texture.Handle,
         0,
         (uint)texture.State,

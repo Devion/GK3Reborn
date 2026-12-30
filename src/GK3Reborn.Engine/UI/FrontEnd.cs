@@ -720,19 +720,8 @@ public sealed class FrontEnd
 
         if (Settings.Upscaler != UpscalerKind.Off)
         {
-            bool pinned = Settings.Upscaler == UpscalerKind.Dlss && Settings.NeuralUplift;
-
-            rows.Add(MenuItem.Choice( "ratio", Text.Say("picture.ratio", "Quality"), Describe(Settings.UpscalerQuality)) with
-            {
-                Enabled = !pinned,
-            });
-
-            // What the player cannot find out by trying it: the row is dead because the network will not scale, not because the setting stopped.
-            if (pinned)
-            {
-                rows.Add(MenuItem.Label(Text.Say( "picture.ratio.pinned", "Neural uplift draws at the window's own size; it reworks the picture "
-                    + "rather than enlarging it.")));
-            }
+            // The independent NR pass preserves the chosen SR or RR quality.
+            rows.Add(MenuItem.Choice( "ratio", Text.Say("picture.ratio", "Quality"), Describe(Settings.UpscalerQuality)));
 
             rows.Add(MenuItem.Label(Between(Settings.Upscaling)));
 

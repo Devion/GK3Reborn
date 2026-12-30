@@ -14,8 +14,7 @@ using GK3Reborn.Foundation.Diagnostics;
 namespace GK3Reborn.Rendering.Upscaling;
 
 /// <summary>
-/// NGX, taken straight from <c>nvngx_dlssnr.dll</c> rather than through Streamline or the
-/// driver.
+/// A separate Direct3D 12 neural session. Streamline still owns the NGX allocator.
 /// </summary>
 internal sealed unsafe partial class Ngx : IDisposable
 {
@@ -29,36 +28,32 @@ internal sealed unsafe partial class Ngx : IDisposable
     /// <summary>What NGX returns when it did the work.</summary>
     private const uint Success = 1;
 
-    /// <summary>The interface version the snippet is told the caller was built against.</summary>
-    private const uint ApiVersion = 0x15;
-
-    /// <summary>The application identifier handed to NGX.</summary>
-    private const ulong ApplicationId = 141959980;
-
     private readonly nint _library;
-    private readonly void* _device;
-
+    private readonly nint _runtime;
+    private readonly void* _session;
     private readonly delegate* unmanaged[Cdecl]<void*, uint> _shutdown;
     private readonly delegate* unmanaged[Cdecl]<void**, uint> _allocateParameters;
     private readonly delegate* unmanaged[Cdecl]<void*, uint> _destroyParameters;
-    private readonly delegate* unmanaged[Cdecl]<void*, uint, void*, void**, uint> _createFeature;
+    private readonly delegate* unmanaged[Cdecl]<void*, void*, uint, void*, void**, uint> _createFeature;
     private readonly delegate* unmanaged[Cdecl]<void*, void*, void*, void*, uint> _evaluateFeature;
-    private readonly delegate* unmanaged[Cdecl]<void*, uint> _releaseFeature;
+    private readonly delegate* unmanaged[Cdecl]<void*, void*, uint> _releaseFeature;
 
     private bool _disposed;
 
     private Ngx(
         nint library,
-        void* device,
+        nint runtime,
+        void* session,
         delegate* unmanaged[Cdecl]<void*, uint> shutdown,
         delegate* unmanaged[Cdecl]<void**, uint> allocateParameters,
         delegate* unmanaged[Cdecl]<void*, uint> destroyParameters,
-        delegate* unmanaged[Cdecl]<void*, uint, void*, void**, uint> createFeature,
+        delegate* unmanaged[Cdecl]<void*, void*, uint, void*, void**, uint> createFeature,
         delegate* unmanaged[Cdecl]<void*, void*, void*, void*, uint> evaluateFeature,
-        delegate* unmanaged[Cdecl]<void*, uint> releaseFeature)
+        delegate* unmanaged[Cdecl]<void*, void*, uint> releaseFeature)
     {
         _library = library;
-        _device = device;
+        _runtime = runtime;
+        _session = session;
         _shutdown = shutdown;
         _allocateParameters = allocateParameters;
         _destroyParameters = destroyParameters;
@@ -104,7 +99,8 @@ internal sealed unsafe partial class Ngx : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(snippet);
 
-        if (device == 0)
+        if (device == 0 || !OperatingSystem.IsWindows() ||
+            RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
             return null;
         }
@@ -122,74 +118,88 @@ internal sealed unsafe partial class Ngx : IDisposable
             return null;
         }
 
-        nint library;
-
-        try
+        // Use the game's local Direct3D 12 adapter. Streamline has already initialised
+        // the NGX core, which owns the parameter allocator and the DLSS SR session.
+        string folder = Path.Combine(AppContext.BaseDirectory, "libs", "GK3NR");
+        string host = Path.Combine(folder, "GK3Reborn.nvngx.dll");
+        string compatible = Path.Combine(folder, "nvngx_dlssnr.dll");
+        if (!File.Exists(host))
         {
-            library = NativeLibrary.Load(snippet);
-        }
-        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException)
-        {
-            Log.Warning(
-                "WARNING GK3R3450: neural rendering: " + Path.GetFileName(snippet) +
-                " would not load (" + error.Message + ").");
-
+            Log.Warning("DLSS NR: optional adapter libs/GK3NR/GK3Reborn.nvngx.dll missing. Keeping DLSS.");
             return null;
         }
 
-        void* initialise = Export(library, "NVSDK_NGX_D3D12_Init_Ext");
-        void* shutdown = Export(library, "NVSDK_NGX_D3D12_Shutdown1");
-        void* create = Export(library, "NVSDK_NGX_D3D12_CreateFeature");
-        void* evaluate = Export(library, "NVSDK_NGX_D3D12_EvaluateFeature");
-        void* release = Export(library, "NVSDK_NGX_D3D12_ReleaseFeature");
-
-        if (initialise is null || shutdown is null || create is null || evaluate is null ||
-            release is null)
-        {
-            Log.Warning(
-                "WARNING GK3R3451: neural rendering: " + Path.GetFileName(snippet) +
-                " does not export the Direct3D 12 entry points a network snippet should.");
-
-            NativeLibrary.Free(library);
-            return null;
-        }
-
-        nint path = Marshal.StringToHGlobalUni(InstallPaths.WritableDirectory("ngx"));
-
+        nint library = 0;
+        nint runtime = 0;
         try
         {
-            var start =
-                (delegate* unmanaged[Cdecl]<ulong, void*, void*, uint, void*, uint>)initialise;
-
-            uint result = start(ApplicationId, (void*)path, (void*)device, ApiVersion, null);
-
-            if (!Ok(result))
+            if (File.Exists(compatible))
             {
-                Log.Warning(
-                    "WARNING GK3R3452: neural rendering: NGX would not start (" +
-                    Reason(result) + ").");
+                using var input = File.OpenRead(compatible);
+                string identity = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+                if (identity != "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED")
+                {
+                    Log.Warning("DLSS NR: unrecognised local FP16 build. Keeping super resolution.");
+                    return null;
+                }
+                snippet = compatible;
+                Log.Info("DLSS NR: verified local OpenNR FP16 310.9.16.");
+            }
 
-                NativeLibrary.Free(library);
+            runtime = NativeLibrary.Load(host);
+            library = NativeLibrary.Load(snippet);
+            var start = (delegate* unmanaged[Cdecl]<nint, nint, char*, void**, uint>)Export(runtime, "GK3NRStartup");
+            var stop = (delegate* unmanaged[Cdecl]<void*, uint>)Export(runtime, "GK3NRShutdown");
+            var make = (delegate* unmanaged[Cdecl]<void*, void*, uint, void*, void**, uint>)Export(runtime, "GK3NRCreate");
+            var run = (delegate* unmanaged[Cdecl]<void*, void*, void*, void*, uint>)Export(runtime, "GK3NREvaluate");
+            var free = (delegate* unmanaged[Cdecl]<void*, void*, uint>)Export(runtime, "GK3NRRelease");
+            if (start == null || stop == null || make == null || run == null || free == null)
+            {
+                Log.Warning("WARNING GK3R3451: DLSS NR adapter is incomplete.");
                 return null;
             }
+
+            void* session = null;
+            string directory = Path.GetDirectoryName(Path.GetFullPath(snippet))!;
+            uint result;
+            fixed (char* path = directory)
+            {
+                result = start(library, device, path, &session);
+            }
+            if (!Ok(result) || session == null)
+            {
+                Log.Warning($"WARNING GK3R3452: DLSS NR startup failed 0x{result:X8} ({Reason(result)}).");
+                return null;
+            }
+
+            var loaded = new Ngx(library, runtime, session, stop,
+                (delegate* unmanaged[Cdecl]<void**, uint>)allocate,
+                (delegate* unmanaged[Cdecl]<void*, uint>)destroy, make, run, free)
+            {
+                Version = VersionOf(snippet),
+            };
+            library = runtime = 0;
+            Log.Info("DLSS NR: D3D12 session started.");
+            return loaded;
+        }
+        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
+                                            or IOException or UnauthorizedAccessException)
+        {
+            Log.Warning("WARNING GK3R3450: DLSS NR unavailable: " + error.Message);
+            return null;
         }
         finally
         {
-            Marshal.FreeHGlobal(path);
-        }
+            if (library != 0)
+            {
+                NativeLibrary.Free(library);
+            }
 
-        return new Ngx(
-            library,
-            (void*)device,
-            (delegate* unmanaged[Cdecl]<void*, uint>)shutdown,
-            (delegate* unmanaged[Cdecl]<void**, uint>)allocate,
-            (delegate* unmanaged[Cdecl]<void*, uint>)destroy,
-            (delegate* unmanaged[Cdecl]<void*, uint, void*, void**, uint>)create,
-            (delegate* unmanaged[Cdecl]<void*, void*, void*, void*, uint>)evaluate,
-            (delegate* unmanaged[Cdecl]<void*, uint>)release)
-        {
-            Version = VersionOf(snippet),
-        };
+            if (runtime != 0)
+            {
+                NativeLibrary.Free(runtime);
+            }
+        }
     }
 
     /// <summary>Makes a parameter block for the network to read.</summary>
@@ -241,7 +251,7 @@ internal sealed unsafe partial class Ngx : IDisposable
         }
 
         void* built = null;
-        uint result = _createFeature((void*)commandList, feature, parameters.Handle, &built);
+        uint result = _createFeature(_session, (void*)commandList, feature, parameters.Handle, &built);
 
         if (Ok(result) && built is not null)
         {
@@ -262,7 +272,7 @@ internal sealed unsafe partial class Ngx : IDisposable
 
         return commandList == 0 || feature == 0 || !parameters.Exists
             ? 0xBAD00005
-            : _evaluateFeature((void*)commandList, (void*)feature, parameters.Handle, null);
+            : _evaluateFeature(_session, (void*)commandList, (void*)feature, parameters.Handle);
     }
 
     /// <summary>Gives a feature back.</summary>
@@ -271,7 +281,7 @@ internal sealed unsafe partial class Ngx : IDisposable
     {
         if (!_disposed && feature != 0)
         {
-            _releaseFeature((void*)feature);
+            _releaseFeature(_session, (void*)feature);
         }
     }
 
@@ -285,8 +295,9 @@ internal sealed unsafe partial class Ngx : IDisposable
 
         _disposed = true;
 
-        _shutdown(_device);
+        _shutdown(_session);
         NativeLibrary.Free(_library);
+        NativeLibrary.Free(_runtime);
     }
 
     /// <summary>Finds the parameter block calls in whichever NGX core is already loaded.</summary>

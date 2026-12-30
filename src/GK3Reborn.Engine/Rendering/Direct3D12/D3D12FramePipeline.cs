@@ -30,6 +30,8 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     private readonly ShaderCompiler _compiler;
     private readonly D3D12FrameSet _frames;
     private readonly D3D12MeshPass _mesh;
+    private D3D12MeshPass? _reconstructionMesh;
+    private bool _withGuides;
     private readonly D3D12ScreenPass _composite;
     private readonly bool _rayTracing;
 
@@ -63,11 +65,20 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     private bool _denoiserBound;
     private D3D12DlssUpscaler? _dlss;
     private D3D12NeuralRenderer? _neural;
+    private D3D12Texture? _neuralColour;
+    private D3D12Texture? _neuralMapped;
+    private D3D12Texture? _neuralDepth;
+    private D3D12Texture? _neuralMotion;
+    private D3D12ScreenPass? _neuralGuides;
+    private long _combinedFrames;
+    private D3D12ScreenPass? _toNetwork;
+    private D3D12ScreenPass? _fromNetwork;
     private bool _neuralRefused;
     private D3D12FsrUpscaler? _fsr;
     private Streamline? _streamline;
     private UpscalerRuntimes? _runtimes;
     private UpscalePlan? _plan;
+    private UpscalePlan? _dlssFallback;
     private int _width;
     private int _height;
     private int _displayWidth;
@@ -117,7 +128,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     /// <summary>What DLSS was asked to do, or null to draw at display resolution.</summary>
     public UpscalePlan? Upscaling
     {
-        get => _plan;
+        get => _dlssFallback ?? _plan;
         set
         {
             if (_plan == value)
@@ -126,6 +137,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             }
 
             _plan = value;
+            _dlssFallback = null;
             _dlss?.Dispose();
             _dlss = null;
             _fsr?.Dispose();
@@ -151,8 +163,9 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     }
 
     /// <summary>What the upscaler is doing, for the startup report.</summary>
-    public string? UpscalerNote =>
-        _neural?.Describe() ?? _dlss?.Describe() ?? _fsr?.Describe();
+    public string? UpscalerNote => _neural is { Applied: true }
+        ? (_dlss is { Reconstructing: true } ? _dlss.Describe() + " + NR" : "NR + " + _dlss?.Describe())
+        : _dlss?.Describe() ?? _fsr?.Describe();
 
     /// <summary>Whether DLSS is available on this machine at all.</summary>
     public bool HasDlss => _streamline is { Ready: true };
@@ -290,18 +303,19 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             ? plan.RenderSize(displayWidth, displayHeight)
             : (displayWidth, displayHeight);
 
-        Resize(renderWidth, renderHeight, displayWidth, displayHeight, clear);
-        PrepareUpscaler(renderWidth, renderHeight, displayWidth, displayHeight);
+        bool guides = _rayTracing && scene?.RayTracing is D3D12GeometryStructure &&
+            Upscaling is { Kind: UpscalerKind.Dlss, RayReconstruction: true } rr &&
+            _streamline is { Ready: true, RayReconstructionNeedsTracedInputs: true } &&
+            _streamline.CanReconstruct(rr.Quality);
+        Resize(renderWidth, renderHeight, displayWidth, displayHeight, clear, guides);
+        PrepareUpscaler(renderWidth, renderHeight, displayWidth, displayHeight, scene is not null);
 
         // A temporal upscaler reconstructs detail from where the samples fell over several
         // frames, so a camera that never moves its sample point gives it the same picture
         // every frame and nothing to reconstruct from — a soft image that never sharpens,
         // which reads as the upscaler not working.
-        // Super resolution wants it and the neural uplift does not care, because the uplift
-        // runs after the tone map on a picture this has already resolved. The hand-driven
-        // network is the exception: it still sits in this slot, and it is told nothing about
-        // jitter.
-        if (_dlss is not null || (_neural is not null && D3D12NeuralRenderer.WantsJitter))
+        // Only the input to DLSS is jittered. An NR pass after RR uses the steady output.
+        if (_dlss is not null)
         {
             int phases = JitterSequence.PhaseCount(renderWidth, displayWidth);
             _jitter = JitterSequence.Offset(_frame, phases);
@@ -369,10 +383,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         CpuDescriptorHandle mirrorTarget = _targets.Cpu(Slots.Mirror);
         list->ClearRenderTargetView(mirrorTarget, nothing, 0, (Silk.NET.Maths.Box2D<int>*)null);
 
-        var colours = new CpuDescriptorHandle[_gbuffer.Length];
+        // The reflection pass uses the original mesh pipeline. Only the main view
+        // supplies reconstruction guides.
+        var colours = new CpuDescriptorHandle[_withGuides ? (int)GBufferFormats.Targets : _gbuffer.Length];
         colours[0] = mirrorTarget;
 
-        for (int i = 1; i < _gbuffer.Length; i++)
+        for (int i = 1; i < colours.Length; i++)
         {
             _gbuffer[i].Transition(list, ResourceStates.RenderTarget);
             colours[i] = _targets.Cpu((uint)i);
@@ -453,11 +469,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             list->OMSetRenderTargets((uint)colours.Length, first, false, &depth);
         }
 
-        _mesh.Begin(list, _geometry, _frames.Table(0), width, height);
+        D3D12MeshPass mesh = _withGuides ? _reconstructionMesh! : _mesh;
+        mesh.Begin(list, _geometry, _frames.Table(0), width, height);
 
         if (scene is not null)
         {
-            _mesh.Record(list, _geometry, scene.Draws(_frames.PreviousSeconds));
+            mesh.Record(list, _geometry, scene.Draws(_frames.PreviousSeconds));
         }
 
         // --- the horizon, where this pass is the one producing the picture ---
@@ -491,7 +508,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         int shownWidth = _displayWidth;
         int shownHeight = _displayHeight;
 
-        if (_dlss is not null || _neural is not null || _fsr is not null)
+        if (_dlss is not null || _fsr is not null)
         {
             // The states are not decorative. Both runtimes are told what each texture is in
             // and believe it: a wrong one is a read through a barrier nobody issued, and a
@@ -515,20 +532,56 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
                 Upscaling?.Sharpness ?? 0f,
                 Upscaling?.HighDynamicRange ?? false);
 
-            bool upscaled = _neural is not null
-                ? _neural.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described)
-                : _dlss is not null
-                    ? _dlss.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described)
-                    : _fsr!.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described);
+            if (_dlss is { Reconstructing: true } && _withGuides)
+            {
+                for (int i = Slots.Diffuse; i < Slots.GuideCount; ++i)
+                {
+                    _gbuffer[i].Transition(list, ResourceStates.NonPixelShaderResource);
+                }
+
+                described = described with
+                {
+                    DiffuseAlbedo = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Diffuse]),
+                    SpecularAlbedo = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Specular]),
+                    NormalRoughness = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Normals]),
+                };
+            }
+
+            // NR alone retains its existing cost. RR needs untouched ray samples.
+            if (_dlss is { Reconstructing: false } && _neural is not null)
+            {
+                finished = ApplyNeural(list, finished, _depth, _gbuffer[2], described);
+                finished.Transition(list, ResourceStates.NonPixelShaderResource);
+            }
+
+            bool upscaled = _dlss is not null
+                ? _dlss.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described)
+                : _fsr!.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described);
 
             if (upscaled)
             {
-                _upscaled.Transition(list, ResourceStates.AllShaderResource);
                 finished = _upscaled;
+                if (_dlss is { Reconstructing: true } && _neural is not null)
+                {
+                    DrawNeuralGuides(list, described.JitterPixels);
+                    finished = ApplyNeural(list, _upscaled, _neuralDepth!, _neuralMotion!,
+                        described with { JitterPixels = Vector2.Zero });
+                    if (ReferenceEquals(finished, _neuralMapped) && ++_combinedFrames == 1)
+                    {
+                        Foundation.Diagnostics.Log.Info(
+                            $"DLSS RR+NR: first joint frame, RR 1001 -> NR 18, {width}x{height} -> {shownWidth}x{shownHeight}");
+                    }
+                }
+                finished.Transition(list, ResourceStates.AllShaderResource);
                 Reset = false;
             }
             else
             {
+                if (_dlss is not null)
+                {
+                    FallBackFromDlss();
+                }
+
                 // The runtime refused the frame. Drawing the small picture stretched is
                 // better than drawing nothing, and the note says which happened.
                 shownWidth = width;
@@ -544,6 +597,57 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         }
 
         return new FramePicture(finished, shownWidth, shownHeight);
+    }
+
+    // The full-size colour from RR has no projection jitter. Convert the
+    // scene's depth and motion without changing the inputs used by DLSS-G.
+    private void DrawNeuralGuides(ID3D12GraphicsCommandList4* list, Vector2 jitter)
+    {
+        _depth!.Transition(list, ResourceStates.PixelShaderResource);
+        _gbuffer[2].Transition(list, ResourceStates.PixelShaderResource);
+        _neuralDepth!.Transition(list, ResourceStates.RenderTarget);
+        _neuralMotion!.Transition(list, ResourceStates.RenderTarget);
+        _neuralGuides!.Draw(list,
+            [_targets!.Cpu(Slots.NeuralDepth), _targets.Cpu(Slots.NeuralMotion)],
+            [_depth, _gbuffer[2]],
+            NeuralGrid(_width, _height, _displayWidth, _displayHeight, jitter),
+            _displayWidth, _displayHeight);
+        _neuralDepth.Transition(list, ResourceStates.NonPixelShaderResource);
+        _neuralMotion.Transition(list, ResourceStates.NonPixelShaderResource);
+        _depth.Transition(list, ResourceStates.NonPixelShaderResource);
+        _gbuffer[2].Transition(list, ResourceStates.NonPixelShaderResource);
+    }
+
+    internal static Vector4 NeuralGrid(int width, int height, int displayWidth, int displayHeight, Vector2 jitter)
+        => new((float)displayWidth / width, (float)displayHeight / height, jitter.X, jitter.Y);
+
+    // Keep the accepted, unmodified source if NR cannot evaluate this frame.
+    private D3D12Texture ApplyNeural(
+        ID3D12GraphicsCommandList4* list, D3D12Texture source, D3D12Texture depth, D3D12Texture motion,
+        in StreamlineFrame frame)
+    {
+        if (_neural is null || _neuralColour is null || _neuralMapped is null)
+        {
+            return source;
+        }
+
+        int width = source.Width;
+        int height = source.Height;
+        CpuDescriptorHandle view = _targets!.Cpu(Slots.Neural);
+        source.Transition(list, ResourceStates.PixelShaderResource);
+        _neuralMapped.Transition(list, ResourceStates.RenderTarget);
+        _toNetwork!.Draw(list, [view], [source], 0f, width, height);
+        _neuralMapped.Transition(list, ResourceStates.NonPixelShaderResource);
+        _neuralColour.Transition(list, ResourceStates.UnorderedAccess);
+        if (!_neural.Record(list, _neuralMapped, depth, motion, _neuralColour, frame))
+        {
+            return source;
+        }
+
+        _neuralColour.Transition(list, ResourceStates.PixelShaderResource);
+        _neuralMapped.Transition(list, ResourceStates.RenderTarget);
+        _fromNetwork!.Draw(list, [view], [_neuralColour, source], 0f, width, height);
+        return _neuralMapped;
     }
 
     /// <summary>Forgets every target, so the next frame builds them again.</summary>
@@ -573,8 +677,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         Release();
 
         _streamline?.Dispose();
+        _toNetwork?.Dispose();
+        _fromNetwork?.Dispose();
+        _neuralGuides?.Dispose();
         _composite.Dispose();
         _mesh.Dispose();
+        _reconstructionMesh?.Dispose();
         _frames.Dispose();
         _particlePass?.Dispose();
         _particlePass = null;
@@ -839,7 +947,8 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
                 _gbuffer[1],
                 _gbuffer[2],
                 settings.AmbientOcclusionRadius,
-                settings.OcclusionSamples);
+                settings.OcclusionSamples,
+                reconstruct: _dlss is { Reconstructing: true } && _withGuides);
 
             shadow = _denoiser.Shadow;
             occlusion = _denoiser.Occlusion;
@@ -942,7 +1051,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     }
 
     private void Resize(
-        int width, int height, int displayWidth, int displayHeight, (float R, float G, float B) clear)
+        int width, int height, int displayWidth, int displayHeight, (float R, float G, float B) clear, bool guides)
     {
         // The clear colour is part of this, not just the size. A target is created with the
         // value it expects to be cleared with, and clearing it with another takes the slow
@@ -951,6 +1060,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             _height == height &&
             _displayWidth == displayWidth &&
             _displayHeight == displayHeight &&
+            _withGuides == guides &&
             _clear == clear &&
             _lit is not null)
         {
@@ -966,7 +1076,9 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         _displayHeight = displayHeight;
         _clear = clear;
 
-        int targets = _rayTracing ? 4 : 3;
+        _withGuides = guides;
+        Reset = true;
+        int targets = guides ? Slots.GuideCount : _rayTracing ? 4 : 3;
         _gbuffer = new D3D12Texture[targets];
 
         (float R, float G, float B, float A) opaque = (clear.R, clear.G, clear.B, 1f);
@@ -984,6 +1096,20 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         {
             _gbuffer[3] = D3D12Texture.CreateRenderTarget(
                 _context, GBufferFormats.Light, width, height, opaque);
+        }
+
+        if (guides)
+        {
+            _reconstructionMesh ??= D3D12MeshPass.Create(
+                _context, _compiler,
+                [GBufferFormats.Light, GBufferFormats.Normal, GBufferFormats.Motion, GBufferFormats.Light,
+                 GBufferFormats.Light, GBufferFormats.Light, GBufferFormats.Normal],
+                GBufferFormats.Depth, rayTracing: true, reconstruction: true);
+            for (int i = Slots.Diffuse; i < Slots.GuideCount; ++i)
+            {
+                _gbuffer[i] = D3D12Texture.CreateRenderTarget(
+                    _context, GBufferFormats.Light, width, height, opaque);
+            }
         }
 
         // Sampled as well as tested, always: the denoiser reads it to turn a pixel back
@@ -1153,8 +1279,40 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         }
     }
 
+    // Apply the new size on the next Prepare, after the current command list is submitted.
+    // Keep the user's choice intact. If even ordinary Quality fails, stop jittering.
+    private void FallBackFromDlss()
+    {
+        if (Upscaling is not { Kind: UpscalerKind.Dlss } requested)
+        {
+            return;
+        }
+
+        if (_withGuides && requested.RayReconstruction)
+        {
+            _dlssFallback = requested with { RayReconstruction = false };
+            Reset = true;
+            Foundation.Diagnostics.Log.Warning("DLSS RR rejected. Restoring standard DLSS at the same resolution.");
+            return;
+        }
+
+        if (_plan?.Quality != UpscalerQuality.UltraQuality)
+        {
+            return;
+        }
+
+        _dlssFallback = requested.Quality == UpscalerQuality.UltraQuality
+            ? requested with { Quality = UpscalerQuality.Quality }
+            : requested with { Kind = UpscalerKind.Off, FrameGeneration = FrameGeneration.Off };
+        _generating = -1;
+        Reset = true;
+        Foundation.Diagnostics.Log.Warning(_dlssFallback.Kind == UpscalerKind.Dlss
+            ? "DLSS Ultra Quality rejected. Retrying at standard Quality."
+            : "DLSS Quality also rejected. Rendering without temporal upscaling.");
+    }
+
     /// <summary>Builds the upscaler the plan asks for, if it is not already the right one.</summary>
-    private void PrepareUpscaler(int width, int height, int displayWidth, int displayHeight)
+    private void PrepareUpscaler(int width, int height, int displayWidth, int displayHeight, bool hasScene)
     {
         PrepareLatency(((uint)width, (uint)height), ((uint)displayWidth, (uint)displayHeight));
 
@@ -1171,76 +1329,77 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             _fsr?.Dispose();
             _fsr = null;
 
-            // The network driven by hand, and only where Streamline is not already driving
-            // it. Once the driver's feature table has its missing entry filled in, sl.dlss_nr
-            // loads and the ordinary path runs the same network with the same settings; this
-            // is what is left for the case where that could not be done — an unfamiliar
-            // driver build, or one that has closed the gap another way.
-            if (asked.Neural.Enabled && _streamline is not { NeuralRenderingLoaded: true })
+            if (_streamline is null)
             {
-                // A network that has given up is let go of here rather than asked again, so
-                // the frame falls through to super resolution instead of being drawn small
-                // and stretched for the rest of the run.
+                _dlss?.Dispose();
+                _dlss = null;
+                RetireNeural();
+                return;
+            }
+
+            if (_dlss is null || !_dlss.Serves(asked, render, display))
+            {
+                _dlss?.Dispose();
+                _dlss = D3D12DlssUpscaler.TryCreate(
+                    _context, _streamline, asked, render, display, _withGuides && _denoiser is not null);
+            }
+
+            if (_dlss is null && _streamline.Ready)
+            {
+                FallBackFromDlss();
+            }
+
+            if (hasScene && asked.Neural.Enabled && _dlss is not null &&
+                _streamline is { Ready: true, NeuralRenderingLoaded: false })
+            {
+                // Use the active stage rather than the checkbox. On a side trip into
+                // a scene without traced geometry NR continues at render resolution.
+                bool afterRr = _dlss.Reconstructing;
+                var size = afterRr ? display : render;
                 if (_neural is { Refused: true })
                 {
                     RetireNeural();
                     _neuralRefused = true;
                 }
 
-                if (_neural is not null && _neural.Serves(asked, render, display))
+                if (!_neuralRefused && (_neural is null || afterRr != (_neuralDepth is not null) ||
+                    !_neural.Serves(asked, size, size)))
                 {
-                    _dlss?.Dispose();
-                    _dlss = null;
-
-                    return;
-                }
-
-                RetireNeural();
-
-                // Asked once for this plan. Everything that stops the network starting is a
-                // fact about the machine rather than about the frame, so trying again every
-                // frame would buy nothing and cost a line in the log each time.
-                if (!_neuralRefused)
-                {
-                    _neural = D3D12NeuralRenderer.TryCreate(
-                        _context, _runtimes, asked, render, display);
-
+                    RetireNeural();
+                    _neural = D3D12NeuralRenderer.TryCreate(_context, _runtimes, asked, size, size);
                     _neuralRefused = _neural is null;
+                    if (_neural is not null)
+                    {
+                        int w = (int)size.Item1;
+                        int h = (int)size.Item2;
+                        _toNetwork ??= D3D12ScreenPass.Create(_context, _compiler, CompositeShaders.Vertex,
+                            NeuralColourShaders.Encode, "neural-encode", 1, 0, [GBufferFormats.Light]);
+                        _fromNetwork ??= D3D12ScreenPass.Create(_context, _compiler, CompositeShaders.Vertex,
+                            NeuralColourShaders.Decode, "neural-decode", 2, 0, [GBufferFormats.Light]);
+                        _neuralColour = D3D12Texture.CreateStorage(_context, GBufferFormats.Light, w, h);
+                        _neuralMapped = D3D12Texture.CreateRenderTarget(_context, GBufferFormats.Light, w, h);
+                        _context.Device->CreateRenderTargetView(
+                            _neuralMapped.Handle, (RenderTargetViewDesc*)null, _targets!.Cpu(Slots.Neural));
+                        if (afterRr)
+                        {
+                            _neuralGuides ??= D3D12ScreenPass.Create(_context, _compiler, CompositeShaders.Vertex,
+                                NeuralColourShaders.Guides, "neural-guides", 2, 16,
+                                [Format.FormatR32Float, GBufferFormats.Motion]);
+                            _neuralDepth = D3D12Texture.CreateRenderTarget(_context, Format.FormatR32Float, w, h);
+                            _neuralMotion = D3D12Texture.CreateRenderTarget(_context, GBufferFormats.Motion, w, h);
+                            _context.Device->CreateRenderTargetView(
+                                _neuralDepth.Handle, (RenderTargetViewDesc*)null, _targets.Cpu(Slots.NeuralDepth));
+                            _context.Device->CreateRenderTargetView(
+                                _neuralMotion.Handle, (RenderTargetViewDesc*)null, _targets.Cpu(Slots.NeuralMotion));
+                        }
+                        Reset = true;
+                    }
                 }
-
-                if (_neural is not null)
-                {
-                    _dlss?.Dispose();
-                    _dlss = null;
-
-                    return;
-                }
-
-                // Asked for and not to be had. Falling through to super resolution is the
-                // right answer rather than drawing nothing: the note on the settings page
-                // says which of the two is running.
             }
             else
             {
                 RetireNeural();
             }
-
-            if (_streamline is null)
-            {
-                _dlss?.Dispose();
-                _dlss = null;
-
-                return;
-            }
-
-            if (_dlss is not null && _dlss.Serves(asked, render, display))
-            {
-                return;
-            }
-
-            _dlss?.Dispose();
-            _dlss = D3D12DlssUpscaler.TryCreate(
-                _context, _streamline, asked, render, display, _rayTracing);
 
             return;
         }
@@ -1278,8 +1437,27 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         }
 
         _context.Wait();
-        _neural.Dispose();
+        FreeNeural();
+        Reset = true;
+    }
+
+    private void FreeNeural()
+    {
+        if (_combinedFrames > 0)
+        {
+            Foundation.Diagnostics.Log.Info($"DLSS RR+NR: successful joint frames = {_combinedFrames}");
+            _combinedFrames = 0;
+        }
+        _neural?.Dispose();
         _neural = null;
+        _neuralColour?.Dispose();
+        _neuralColour = null;
+        _neuralMapped?.Dispose();
+        _neuralMapped = null;
+        _neuralDepth?.Dispose();
+        _neuralDepth = null;
+        _neuralMotion?.Dispose();
+        _neuralMotion = null;
     }
 
     private void Release()
@@ -1314,9 +1492,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         _targets?.Dispose();
         _depths?.Dispose();
         _dlss?.Dispose();
-        _neural?.Dispose();
-
-        _neural = null;
+        FreeNeural();
         _depth = null;
         _upscaled = null;
         _lit = null;
@@ -1330,13 +1506,18 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     /// <summary>Where each render target view sits in this pipeline's own heap.</summary>
     private static class Slots
     {
-        /// <summary>After the G-buffer, whose targets take the first four.</summary>
-        internal const uint Lit = GBufferFormats.Targets;
+        internal const int Diffuse = (int)GBufferFormats.Targets;
+        internal const int Specular = Diffuse + 1;
+        internal const int Normals = Specular + 1;
+        internal const int GuideCount = Normals + 1;
+        internal const uint Lit = GuideCount;
 
         /// <summary>And after that, the one a mirror's reflection is drawn into.</summary>
-        internal const uint Mirror = GBufferFormats.Targets + 1;
+        internal const uint Mirror = Lit + 1;
 
-        /// <summary>How many render-target views one frame needs in all.</summary>
-        internal const uint Count = GBufferFormats.Targets + 2;
+        internal const uint Neural = Mirror + 1;
+        internal const uint NeuralDepth = Neural + 1;
+        internal const uint NeuralMotion = NeuralDepth + 1;
+        internal const uint Count = NeuralMotion + 1;
     }
 }

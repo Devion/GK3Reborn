@@ -328,11 +328,8 @@ public static partial class Application
         var runtimes = Rendering.Upscaling.UpscalerRuntimes.Find(Option(args, "--libs-dir"));
         Log.Info(runtimes.ToString());
 
-        // Before Streamline, and it has to be: Streamline asks every feature it was told to load for its requirements while it starts, and a feature.
-        if (settings.NeuralUplift)
-        {
-            Rendering.Upscaling.NgxFeatureTable.TryEnable();
-        }
+        // The optional local neural rendering pass uses its own NGX session.
+        // Leave the driver and Streamline's feature table untouched.
 
         // --width and --height, for photographing the interface at a display size this machine has not got.
         OpenedRenderer drawing = OpenRenderer( backend, insisted: backendAsked is not null || wantsVr, $"GK3Reborn - {sceneName}",

@@ -53,7 +53,10 @@ public sealed class UpscalerRuntimes
     public const string StreamlineFrameGeneration = "sl.dlss_g.dll";
 
     /// <summary>Streamline's ray-reconstruction plugin.</summary>
-    public const string StreamlineRayReconstruction = "sl.dlss_nr.dll";
+    public const string StreamlineRayReconstruction = "sl.dlss_d.dll";
+
+    /// <summary>Streamline's separate neural rendering plugin.</summary>
+    public const string StreamlineNeuralRendering = "sl.dlss_nr.dll";
 
     /// <summary>The super-resolution network itself.</summary>
     public const string NgxSuperResolution = "nvngx_dlss.dll";
@@ -62,7 +65,10 @@ public sealed class UpscalerRuntimes
     public const string NgxFrameGeneration = "nvngx_dlssg.dll";
 
     /// <summary>The ray-reconstruction network.</summary>
-    public const string NgxRayReconstruction = "nvngx_dlssnr.dll";
+    public const string NgxRayReconstruction = "nvngx_dlssd.dll";
+
+    /// <summary>The neural uplift network.</summary>
+    public const string NgxNeuralRendering = "nvngx_dlssnr.dll";
 
     private UpscalerRuntimes(
         IReadOnlyList<string> searched,
@@ -165,7 +171,7 @@ public sealed class UpscalerRuntimes
                 [StreamlineFrameGeneration, NgxFrameGeneration]),
             Look(searched, StreamlineRayReconstruction,
                 [StreamlineRayReconstruction, NgxRayReconstruction]),
-            Look(searched, NgxRayReconstruction, [NgxRayReconstruction]));
+            Look(searched, NgxNeuralRendering, [NgxNeuralRendering]));
     }
 
     /// <summary>Finds one file in the directories searched.</summary>

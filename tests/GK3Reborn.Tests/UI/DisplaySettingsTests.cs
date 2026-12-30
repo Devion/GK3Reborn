@@ -460,6 +460,29 @@ public sealed class DisplaySettingsTests
     }
 
     [Fact]
+    public void The_two_neural_switches_preserve_ultra_quality_and_its_menu_control()
+    {
+        FrontEnd front = On(FrontEndPage.Video, new Settings
+        {
+            Upscaler = UpscalerKind.Dlss,
+            UpscalerQuality = UpscalerQuality.UltraQuality,
+            NeuralUplift = true,
+            RayReconstruction = false,
+        });
+        front.DlssRayReconstruction = true;
+        Assert.True(Row(front, "ratio")!.Value.Enabled);
+        Assert.True(Row(front, "reconstruction")!.Value.Enabled);
+        Step(front, "reconstruction");
+        Assert.True(front.Settings.Upscaling.Neural.Enabled);
+        Assert.True(front.Settings.Upscaling.RayReconstruction);
+        Assert.True(Row(front, "ratio")!.Value.Enabled);
+        Assert.Equal(UpscalerQuality.UltraQuality, front.Settings.Upscaling.Quality);
+        Step(front, "reconstruction");
+        Assert.False(front.Settings.Upscaling.RayReconstruction);
+        Assert.True(front.Settings.Upscaling.Neural.Enabled);
+    }
+
+    [Fact]
     public void Frame_generation_is_disabled_until_a_runtime_can_do_it()
     {
         FrontEnd front = On(FrontEndPage.Video, new Settings { Upscaler = UpscalerKind.Dlss });

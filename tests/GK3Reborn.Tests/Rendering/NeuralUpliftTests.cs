@@ -118,12 +118,14 @@ public sealed class NeuralUpliftTests
         Assert.Equal(NeuralUplift.Highest, uplift.Style);
     }
 
-    /// <summary>Turning the network on draws the room at the size the window is.</summary>
+    /// <summary>NR runs at the same size as the depth and motion buffers before DLSS.</summary>
     [Theory]
+    [InlineData(UpscalerQuality.Native)]
+    [InlineData(UpscalerQuality.UltraQuality)]
     [InlineData(UpscalerQuality.Performance)]
     [InlineData(UpscalerQuality.Quality)]
     [InlineData(UpscalerQuality.UltraPerformance)]
-    public void The_network_draws_at_the_size_it_shows(UpscalerQuality asked)
+    public void The_network_preserves_the_render_ratio(UpscalerQuality asked)
     {
         var plan = new UpscalePlan
         {
@@ -132,9 +134,59 @@ public sealed class NeuralUpliftTests
             Neural = new NeuralUplift { Enabled = true },
         }.Sane();
 
-        Assert.Equal(UpscalerQuality.Native, plan.Quality);
-        Assert.Equal(1f, plan.Ratio);
-        Assert.Equal((1920, 1080), plan.RenderSize(1920, 1080));
+        var standard = (plan with { Neural = NeuralUplift.None }).Sane();
+        Assert.Equal(asked, plan.Quality);
+        Assert.Equal(standard.Ratio, plan.Ratio);
+        Assert.Equal(standard.RenderSize(1920, 1080), plan.RenderSize(1920, 1080));
+    }
+
+    [Fact]
+    public void The_ultrawide_neural_scene_retains_ultra_quality_and_frame_generation()
+    {
+        var settings = new Settings
+        {
+            Upscaler = UpscalerKind.Dlss,
+            UpscalerQuality = UpscalerQuality.UltraQuality,
+            NeuralUplift = true,
+            RayReconstruction = false,
+            FrameGeneration = FrameGeneration.Interpolated,
+        };
+        Assert.Equal((2646, 1108), settings.Upscaling.RenderSize(3440, 1440));
+        Assert.Equal(FrameGeneration.Interpolated, settings.Upscaling.FrameGeneration);
+        Assert.False(settings.Upscaling.RayReconstruction);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Reconstruction_and_uplift_are_independent_at_ultra_quality(bool rr, bool nr)
+    {
+        var plan = new Settings
+        {
+            Upscaler = UpscalerKind.Dlss,
+            UpscalerQuality = UpscalerQuality.UltraQuality,
+            RayReconstruction = rr,
+            NeuralUplift = nr,
+            FrameGeneration = FrameGeneration.Interpolated,
+        }.Upscaling;
+
+        Assert.Equal(rr, plan.RayReconstruction);
+        Assert.Equal(nr, plan.Neural.Enabled);
+        Assert.Equal((2646, 1108), plan.RenderSize(3440, 1440));
+        Assert.Equal(FrameGeneration.Interpolated, plan.FrameGeneration);
+    }
+
+    [Fact]
+    public void Post_reconstruction_vectors_have_independent_pixel_scales_and_source_jitter()
+    {
+        var grid = GK3Reborn.Rendering.Direct3D12.D3D12FramePipeline.NeuralGrid(
+            2646, 1108, 3440, 1440, new System.Numerics.Vector2(-0.25f, 0.125f));
+        Assert.Equal(3440f / 2646, grid.X);
+        Assert.Equal(1440f / 1108, grid.Y);
+        Assert.Equal(-0.25f, grid.Z);
+        Assert.Equal(0.125f, grid.W);
     }
 
     /// <summary>With the network off, the rung the player chose is the rung they get.</summary>
