@@ -53,4 +53,15 @@ public readonly record struct StreamlineFrame(
     float Aspect,
     bool Sharpen,
     float Sharpness,
-    bool HighDynamicRange);
+    bool HighDynamicRange)
+{
+    public UpscaleSurface DiffuseAlbedo { get; init; }
+    public UpscaleSurface SpecularAlbedo { get; init; }
+    public UpscaleSurface NormalRoughness { get; init; }
+
+    internal bool HasMaterialGuides =>
+        Fits(DiffuseAlbedo) && Fits(SpecularAlbedo) && Fits(NormalRoughness);
+
+    private bool Fits(UpscaleSurface guide) =>
+        guide.Exists && guide.Width == Colour.Width && guide.Height == Colour.Height;
+}

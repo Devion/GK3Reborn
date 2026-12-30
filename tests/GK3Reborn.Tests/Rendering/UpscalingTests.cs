@@ -10,6 +10,48 @@ namespace GK3Reborn.Tests.Rendering;
 /// </summary>
 public sealed class UpscalePlanTests
 {
+    [Fact]
+    public void Reconstruction_needs_all_three_guides_at_render_resolution()
+    {
+        var colour = new UpscaleSurface(1, 0, 0, 2646, 1108, 10);
+        var frame = new StreamlineFrame
+        {
+            Colour = colour,
+            DiffuseAlbedo = colour with { Native = 2 },
+            SpecularAlbedo = colour with { Native = 3 },
+            NormalRoughness = colour with { Native = 4 },
+        };
+        Assert.True(frame.HasMaterialGuides);
+        Assert.False((frame with { DiffuseAlbedo = default }).HasMaterialGuides);
+        Assert.False((frame with { SpecularAlbedo = colour with { Height = 1440 } }).HasMaterialGuides);
+        Assert.False((frame with { NormalRoughness = colour with { Width = 3440 } }).HasMaterialGuides);
+    }
+
+    [Theory]
+    [InlineData(true, true, true, true)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(true, true, false, false)]
+    public void Extra_targets_only_in_traced_reconstruction_fragment_shader(
+        bool fragment, bool traced, bool reconstruction, bool enabled)
+    {
+        string source = GK3Reborn.Rendering.Shaders.MeshShaders.Compose(fragment, traced, reconstruction);
+        Assert.Equal(enabled, source.Contains("#define DLSS_RR_GUIDES 1", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(UpscalerQuality.UltraQuality, 3u, 2646, 1108)]
+    [InlineData(UpscalerQuality.Quality, 3u, 2293, 960)]
+    [InlineData(UpscalerQuality.Native, 6u, 3440, 1440)]
+    [InlineData(UpscalerQuality.Balanced, 2u, 2024, 847)]
+    public void Dlss_mode_and_render_size_are_independent(
+        UpscalerQuality quality, uint mode, int width, int height)
+    {
+        var plan = new UpscalePlan { Kind = UpscalerKind.Dlss, Quality = quality };
+        Assert.Equal(mode, Streamline.Mode(plan.Quality));
+        Assert.Equal((width, height), plan.RenderSize(3440, 1440));
+    }
+
     [Theory]
     [InlineData(UpscalerQuality.Native, 1920, 1080)]
     [InlineData(UpscalerQuality.UltraQuality, 1477, 831)]

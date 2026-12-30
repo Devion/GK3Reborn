@@ -87,7 +87,7 @@ public sealed unsafe class D3D12NeuralRenderer : IDisposable
             return null;
         }
 
-        if (runtimes?.Locate(UpscalerRuntimes.NgxRayReconstruction) is not { Length: > 0 } snippet)
+        if (runtimes?.Locate(UpscalerRuntimes.NgxNeuralRendering) is not { Length: > 0 } snippet)
         {
             return null;
         }

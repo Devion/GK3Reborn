@@ -30,6 +30,8 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     private readonly ShaderCompiler _compiler;
     private readonly D3D12FrameSet _frames;
     private readonly D3D12MeshPass _mesh;
+    private D3D12MeshPass? _reconstructionMesh;
+    private bool _withGuides;
     private readonly D3D12ScreenPass _composite;
     private readonly bool _rayTracing;
 
@@ -68,6 +70,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     private Streamline? _streamline;
     private UpscalerRuntimes? _runtimes;
     private UpscalePlan? _plan;
+    private UpscalePlan? _dlssFallback;
     private int _width;
     private int _height;
     private int _displayWidth;
@@ -117,7 +120,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     /// <summary>What DLSS was asked to do, or null to draw at display resolution.</summary>
     public UpscalePlan? Upscaling
     {
-        get => _plan;
+        get => _dlssFallback ?? _plan;
         set
         {
             if (_plan == value)
@@ -126,6 +129,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             }
 
             _plan = value;
+            _dlssFallback = null;
             _dlss?.Dispose();
             _dlss = null;
             _fsr?.Dispose();
@@ -290,7 +294,11 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             ? plan.RenderSize(displayWidth, displayHeight)
             : (displayWidth, displayHeight);
 
-        Resize(renderWidth, renderHeight, displayWidth, displayHeight, clear);
+        bool guides = _rayTracing && scene?.RayTracing is D3D12GeometryStructure &&
+            Upscaling is { Kind: UpscalerKind.Dlss, RayReconstruction: true, Neural.Enabled: false } rr &&
+            _streamline is { Ready: true, RayReconstructionNeedsTracedInputs: true } &&
+            _streamline.CanReconstruct(rr.Quality);
+        Resize(renderWidth, renderHeight, displayWidth, displayHeight, clear, guides);
         PrepareUpscaler(renderWidth, renderHeight, displayWidth, displayHeight);
 
         // A temporal upscaler reconstructs detail from where the samples fell over several
@@ -369,10 +377,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         CpuDescriptorHandle mirrorTarget = _targets.Cpu(Slots.Mirror);
         list->ClearRenderTargetView(mirrorTarget, nothing, 0, (Silk.NET.Maths.Box2D<int>*)null);
 
-        var colours = new CpuDescriptorHandle[_gbuffer.Length];
+        // The reflection pass uses the original mesh pipeline. Only the main view
+        // supplies reconstruction guides.
+        var colours = new CpuDescriptorHandle[_withGuides ? (int)GBufferFormats.Targets : _gbuffer.Length];
         colours[0] = mirrorTarget;
 
-        for (int i = 1; i < _gbuffer.Length; i++)
+        for (int i = 1; i < colours.Length; i++)
         {
             _gbuffer[i].Transition(list, ResourceStates.RenderTarget);
             colours[i] = _targets.Cpu((uint)i);
@@ -453,11 +463,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             list->OMSetRenderTargets((uint)colours.Length, first, false, &depth);
         }
 
-        _mesh.Begin(list, _geometry, _frames.Table(0), width, height);
+        D3D12MeshPass mesh = _withGuides ? _reconstructionMesh! : _mesh;
+        mesh.Begin(list, _geometry, _frames.Table(0), width, height);
 
         if (scene is not null)
         {
-            _mesh.Record(list, _geometry, scene.Draws(_frames.PreviousSeconds));
+            mesh.Record(list, _geometry, scene.Draws(_frames.PreviousSeconds));
         }
 
         // --- the horizon, where this pass is the one producing the picture ---
@@ -515,6 +526,21 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
                 Upscaling?.Sharpness ?? 0f,
                 Upscaling?.HighDynamicRange ?? false);
 
+            if (_dlss is { Reconstructing: true } && _withGuides)
+            {
+                for (int i = Slots.Diffuse; i < Slots.GuideCount; ++i)
+                {
+                    _gbuffer[i].Transition(list, ResourceStates.NonPixelShaderResource);
+                }
+
+                described = described with
+                {
+                    DiffuseAlbedo = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Diffuse]),
+                    SpecularAlbedo = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Specular]),
+                    NormalRoughness = D3D12DlssUpscaler.Surface(_gbuffer[Slots.Normals]),
+                };
+            }
+
             bool upscaled = _neural is not null
                 ? _neural.Record(list, finished, _depth, _gbuffer[2], _upscaled!, described)
                 : _dlss is not null
@@ -529,6 +555,11 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             }
             else
             {
+                if (_dlss is not null)
+                {
+                    FallBackFromDlss();
+                }
+
                 // The runtime refused the frame. Drawing the small picture stretched is
                 // better than drawing nothing, and the note says which happened.
                 shownWidth = width;
@@ -575,6 +606,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         _streamline?.Dispose();
         _composite.Dispose();
         _mesh.Dispose();
+        _reconstructionMesh?.Dispose();
         _frames.Dispose();
         _particlePass?.Dispose();
         _particlePass = null;
@@ -839,7 +871,8 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
                 _gbuffer[1],
                 _gbuffer[2],
                 settings.AmbientOcclusionRadius,
-                settings.OcclusionSamples);
+                settings.OcclusionSamples,
+                reconstruct: _dlss is { Reconstructing: true } && _withGuides);
 
             shadow = _denoiser.Shadow;
             occlusion = _denoiser.Occlusion;
@@ -942,7 +975,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     }
 
     private void Resize(
-        int width, int height, int displayWidth, int displayHeight, (float R, float G, float B) clear)
+        int width, int height, int displayWidth, int displayHeight, (float R, float G, float B) clear, bool guides)
     {
         // The clear colour is part of this, not just the size. A target is created with the
         // value it expects to be cleared with, and clearing it with another takes the slow
@@ -951,6 +984,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             _height == height &&
             _displayWidth == displayWidth &&
             _displayHeight == displayHeight &&
+            _withGuides == guides &&
             _clear == clear &&
             _lit is not null)
         {
@@ -966,7 +1000,9 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         _displayHeight = displayHeight;
         _clear = clear;
 
-        int targets = _rayTracing ? 4 : 3;
+        _withGuides = guides;
+        Reset = true;
+        int targets = guides ? Slots.GuideCount : _rayTracing ? 4 : 3;
         _gbuffer = new D3D12Texture[targets];
 
         (float R, float G, float B, float A) opaque = (clear.R, clear.G, clear.B, 1f);
@@ -984,6 +1020,20 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         {
             _gbuffer[3] = D3D12Texture.CreateRenderTarget(
                 _context, GBufferFormats.Light, width, height, opaque);
+        }
+
+        if (guides)
+        {
+            _reconstructionMesh ??= D3D12MeshPass.Create(
+                _context, _compiler,
+                [GBufferFormats.Light, GBufferFormats.Normal, GBufferFormats.Motion, GBufferFormats.Light,
+                 GBufferFormats.Light, GBufferFormats.Light, GBufferFormats.Normal],
+                GBufferFormats.Depth, rayTracing: true, reconstruction: true);
+            for (int i = Slots.Diffuse; i < Slots.GuideCount; ++i)
+            {
+                _gbuffer[i] = D3D12Texture.CreateRenderTarget(
+                    _context, GBufferFormats.Light, width, height, opaque);
+            }
         }
 
         // Sampled as well as tested, always: the denoiser reads it to turn a pixel back
@@ -1153,6 +1203,38 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         }
     }
 
+    // Apply the new size on the next Prepare, after the current command list is submitted.
+    // Keep the user's choice intact. If even ordinary Quality fails, stop jittering.
+    private void FallBackFromDlss()
+    {
+        if (Upscaling is not { Kind: UpscalerKind.Dlss } requested)
+        {
+            return;
+        }
+
+        if (_withGuides && requested.RayReconstruction)
+        {
+            _dlssFallback = requested with { RayReconstruction = false };
+            Reset = true;
+            Foundation.Diagnostics.Log.Warning("DLSS RR rejected. Restoring standard DLSS at the same resolution.");
+            return;
+        }
+
+        if (_plan?.Quality != UpscalerQuality.UltraQuality)
+        {
+            return;
+        }
+
+        _dlssFallback = requested.Quality == UpscalerQuality.UltraQuality
+            ? requested with { Quality = UpscalerQuality.Quality }
+            : requested with { Kind = UpscalerKind.Off, FrameGeneration = FrameGeneration.Off };
+        _generating = -1;
+        Reset = true;
+        Foundation.Diagnostics.Log.Warning(_dlssFallback.Kind == UpscalerKind.Dlss
+            ? "DLSS Ultra Quality rejected. Retrying at standard Quality."
+            : "DLSS Quality also rejected. Rendering without temporal upscaling.");
+    }
+
     /// <summary>Builds the upscaler the plan asks for, if it is not already the right one.</summary>
     private void PrepareUpscaler(int width, int height, int displayWidth, int displayHeight)
     {
@@ -1240,7 +1322,12 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
 
             _dlss?.Dispose();
             _dlss = D3D12DlssUpscaler.TryCreate(
-                _context, _streamline, asked, render, display, _rayTracing);
+                _context, _streamline, asked, render, display, _withGuides && _denoiser is not null);
+
+            if (_dlss is null && _streamline.Ready)
+            {
+                FallBackFromDlss();
+            }
 
             return;
         }
@@ -1330,13 +1417,16 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     /// <summary>Where each render target view sits in this pipeline's own heap.</summary>
     private static class Slots
     {
-        /// <summary>After the G-buffer, whose targets take the first four.</summary>
-        internal const uint Lit = GBufferFormats.Targets;
+        internal const int Diffuse = (int)GBufferFormats.Targets;
+        internal const int Specular = Diffuse + 1;
+        internal const int Normals = Specular + 1;
+        internal const int GuideCount = Normals + 1;
+        internal const uint Lit = GuideCount;
 
         /// <summary>And after that, the one a mirror's reflection is drawn into.</summary>
-        internal const uint Mirror = GBufferFormats.Targets + 1;
+        internal const uint Mirror = Lit + 1;
 
         /// <summary>How many render-target views one frame needs in all.</summary>
-        internal const uint Count = GBufferFormats.Targets + 2;
+        internal const uint Count = Mirror + 1;
     }
 }
