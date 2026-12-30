@@ -11,6 +11,19 @@ namespace GK3Reborn.Tests.Rendering;
 public sealed class UpscalePlanTests
 {
     [Theory]
+    [InlineData(UpscalerQuality.UltraQuality, 3u, 2646, 1108)]
+    [InlineData(UpscalerQuality.Quality, 3u, 2293, 960)]
+    [InlineData(UpscalerQuality.Native, 6u, 3440, 1440)]
+    [InlineData(UpscalerQuality.Balanced, 2u, 2024, 847)]
+    public void Dlss_mode_and_render_size_are_independent(
+        UpscalerQuality quality, uint mode, int width, int height)
+    {
+        var plan = new UpscalePlan { Kind = UpscalerKind.Dlss, Quality = quality };
+        Assert.Equal(mode, Streamline.Mode(plan.Quality));
+        Assert.Equal((width, height), plan.RenderSize(3440, 1440));
+    }
+
+    [Theory]
     [InlineData(UpscalerQuality.Native, 1920, 1080)]
     [InlineData(UpscalerQuality.UltraQuality, 1477, 831)]
     [InlineData(UpscalerQuality.Quality, 1280, 720)]
