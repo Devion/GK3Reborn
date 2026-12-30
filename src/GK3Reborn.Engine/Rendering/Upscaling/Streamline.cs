@@ -557,11 +557,7 @@ public sealed unsafe class Streamline : IDisposable
                 Preset = (uint)asked.Preset,
                 Style = (uint)asked.Style,
 
-                // The one rung this feature does not have. It takes max performance,
-                // balanced, max quality, ultra performance and DLAA and refuses ultra
-                // quality by number, so asking for that rung here is asking the plugin to
-                // decline every frame. Max quality is the neighbour to fall back to.
-                PerformanceMode = mode == 5 ? 3 : mode,
+                PerformanceMode = mode,
             };
 
             SlViewport target = Viewport();
@@ -1186,13 +1182,14 @@ public sealed unsafe class Streamline : IDisposable
     };
 
     /// <summary>The DLSS mode one rung of the quality ladder means.</summary>
-    private static uint Mode(UpscalerQuality quality) => quality switch
+    internal static uint Mode(UpscalerQuality quality) => quality switch
     {
         // Not "off": a ratio of one is what NVIDIA calls DLAA, and it is the whole budget
         // spent on anti-aliasing rather than on resolution.
         UpscalerQuality.Native => 6,
-        UpscalerQuality.UltraQuality => 5,
-        UpscalerQuality.Quality => 3,
+        // NGX rejects mode 5 (0x0 optimal size). Ultra Quality keeps the 1.3 ratio
+        // from UpscalePlan. The tagged input extents tell MaxQuality the actual size.
+        UpscalerQuality.UltraQuality or UpscalerQuality.Quality => 3,
         UpscalerQuality.Balanced => 2,
         UpscalerQuality.Performance => 1,
         _ => 4,

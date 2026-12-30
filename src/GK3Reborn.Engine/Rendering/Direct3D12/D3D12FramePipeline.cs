@@ -68,6 +68,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     private Streamline? _streamline;
     private UpscalerRuntimes? _runtimes;
     private UpscalePlan? _plan;
+    private UpscalePlan? _dlssFallback;
     private int _width;
     private int _height;
     private int _displayWidth;
@@ -117,7 +118,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
     /// <summary>What DLSS was asked to do, or null to draw at display resolution.</summary>
     public UpscalePlan? Upscaling
     {
-        get => _plan;
+        get => _dlssFallback ?? _plan;
         set
         {
             if (_plan == value)
@@ -126,6 +127,7 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             }
 
             _plan = value;
+            _dlssFallback = null;
             _dlss?.Dispose();
             _dlss = null;
             _fsr?.Dispose();
@@ -529,6 +531,11 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             }
             else
             {
+                if (_dlss is not null)
+                {
+                    FallBackFromUltraQuality();
+                }
+
                 // The runtime refused the frame. Drawing the small picture stretched is
                 // better than drawing nothing, and the note says which happened.
                 shownWidth = width;
@@ -1153,6 +1160,25 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
         }
     }
 
+    // Apply the new size on the next Prepare, after the current command list is submitted.
+    // Keep the user's choice intact. If even ordinary Quality fails, stop jittering.
+    private void FallBackFromUltraQuality()
+    {
+        if (_plan is not { Kind: UpscalerKind.Dlss, Quality: UpscalerQuality.UltraQuality } requested)
+        {
+            return;
+        }
+
+        _dlssFallback = _dlssFallback is null
+            ? requested with { Quality = UpscalerQuality.Quality }
+            : requested with { Kind = UpscalerKind.Off, FrameGeneration = FrameGeneration.Off };
+        _generating = -1;
+        Reset = true;
+        Foundation.Diagnostics.Log.Warning(_dlssFallback.Kind == UpscalerKind.Dlss
+            ? "DLSS Ultra Quality rejected. Retrying at standard Quality."
+            : "DLSS Quality also rejected. Rendering without temporal upscaling.");
+    }
+
     /// <summary>Builds the upscaler the plan asks for, if it is not already the right one.</summary>
     private void PrepareUpscaler(int width, int height, int displayWidth, int displayHeight)
     {
@@ -1241,6 +1267,11 @@ public sealed unsafe class D3D12FramePipeline : IDisposable
             _dlss?.Dispose();
             _dlss = D3D12DlssUpscaler.TryCreate(
                 _context, _streamline, asked, render, display, _rayTracing);
+
+            if (_dlss is null && _streamline.Ready)
+            {
+                FallBackFromUltraQuality();
+            }
 
             return;
         }
