@@ -92,18 +92,9 @@ public sealed record UpscalePlan
     public UpscalePlan Sane() => this with
     {
         Kind = Enum.IsDefined(Kind) ? Kind : UpscalerKind.Off,
-        // The network runs one-to-one and only one-to-one, for two reasons that both hold.
-        // It is handed depth and motion, and those are the size the room was drawn at, so a
-        // picture shown at any other size would have it reading its guides off the edge. And
-        // the plugin sets no scaling ratio for it in any case — the parameter names for one
-        // are not in the plugin at all — so asked to scale it refuses every frame. Pinning
-        // the rung is what makes the setting mean what it says.
-        //
-        // Native is not nothing: with DLSS selected the upscaler still runs as DLAA, and the
-        // uplift reworks what it resolved.
-        Quality = Neural is { Enabled: true }
-            ? UpscalerQuality.Native
-            : Enum.IsDefined(Quality) ? Quality : UpscalerQuality.Quality,
+        // NR is one-to-one, at input resolution before SR or at output resolution after RR.
+        // DLSS remains responsible for the player's chosen upscale ratio.
+        Quality = Enum.IsDefined(Quality) ? Quality : UpscalerQuality.Quality,
         Sharpness = float.IsFinite(Sharpness) ? Math.Clamp(Sharpness, 0f, 1f) : 0.5f,
         FrameGeneration = Enum.IsDefined(FrameGeneration) ? FrameGeneration : FrameGeneration.Off,
         Latency = Enum.IsDefined(Latency) ? Latency : LatencyMode.On,
