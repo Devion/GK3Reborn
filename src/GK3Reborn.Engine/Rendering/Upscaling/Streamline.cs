@@ -102,6 +102,7 @@ public sealed unsafe class Streamline : IDisposable
 
     private delegate* unmanaged[Cdecl]<void*, void*, uint> _setDlssOptions;
     private delegate* unmanaged[Cdecl]<void*, void*, uint> _setDlssdOptions;
+    private SlDlssdOptions _rayOptions;
     private delegate* unmanaged[Cdecl]<void*, void*, uint> _setDlssnrOptions;
     private delegate* unmanaged[Cdecl]<void*, void*, uint> _setFrameGenerationOptions;
 
@@ -167,7 +168,7 @@ public sealed unsafe class Streamline : IDisposable
     public bool Supported { get; private set; }
 
     /// <summary>Whether ray reconstruction is loaded, supported and driveable.</summary>
-    public bool HasRayReconstruction => _denoiser != 0;
+    public bool HasRayReconstruction => _denoiser == FeatureRayReconstruction;
 
     /// <summary>Which of the two denoising plugins is the one that loaded.</summary>
     public string RayReconstructionVariant => _denoiser switch
@@ -263,10 +264,15 @@ public sealed unsafe class Streamline : IDisposable
         bool frameGeneration = wantFrameGeneration &&
                                runtimes.DlssFrameGeneration.Present;
 
-        bool rayReconstruction = wantRayReconstruction &&
+        // Only the Direct3D 12 path supplies DLSSD's material guides. Uplift uses
+        // a separate network and should never gate availability of DLSSD.
+        bool rayReconstruction = wantRayReconstruction && renderApi == RenderApiDirect3D12 &&
                                  runtimes.DlssRayReconstruction.Present;
+        bool neuralRendering = wantRayReconstruction && !rayReconstruction &&
+                               runtimes.NeuralRendering.Present &&
+                               runtimes.Locate(UpscalerRuntimes.StreamlineNeuralRendering) is not null;
 
-        if (!started.Start(directory, frameGeneration, rayReconstruction))
+        if (!started.Start(directory, frameGeneration, rayReconstruction, neuralRendering))
         {
             started.Dispose();
             return null;
@@ -278,24 +284,14 @@ public sealed unsafe class Streamline : IDisposable
 
         started.Gather(FeatureSuperResolution);
 
-        if (rayReconstruction)
+        if (rayReconstruction || neuralRendering)
         {
-            // Whichever of the two plugins is beside the interposer. Neural rendering is
-            // asked after first because it is the one current bundles ship: the network file
-            // this build looks for is nvngx_dlssnr.dll, which is its network and not the
-            // documented feature's. A feature whose plugin is absent simply states no
-            // requirements, so asking after both costs a call.
-            if (started.Gather(FeatureNeuralRendering) &&
-                started.Loaded(FeatureNeuralRendering))
+            uint feature = rayReconstruction ? FeatureRayReconstruction : FeatureNeuralRendering;
+            if (started.Gather(feature) && started.Loaded(feature))
             {
-                started._denoiser = FeatureNeuralRendering;
+                started._denoiser = feature;
             }
-            else if (started.Gather(FeatureRayReconstruction) &&
-                     started.Loaded(FeatureRayReconstruction))
-            {
-                started._denoiser = FeatureRayReconstruction;
-            }
-            else
+            else if (rayReconstruction)
             {
                 started.Note();
             }
@@ -582,22 +578,14 @@ public sealed unsafe class Streamline : IDisposable
                 OutputHeight = display.Height,
                 PreExposure = 1f,
                 ExposureScale = 1f,
-                ColorBuffersHdr = (byte)(highDynamicRange ? 1 : 0),
-
-                // The roughness rides in the normal target's spare channel, which is the
-                // mode that costs no extra render target. See MeshShaders.
+                // This is a linear, floating-point signal before display encoding.
+                ColorBuffersHdr = 1,
+                // RR has its own presets. A Super Resolution letter is not an RR model.
                 NormalRoughnessMode = 1,
-                DlaaPreset = chosen,
-                QualityPreset = chosen,
-                BalancedPreset = chosen,
-                PerformancePreset = chosen,
-                UltraPerformancePreset = chosen,
-                UltraQualityPreset = chosen,
             };
 
-            SlViewport viewport = Viewport();
-
-            return _setDlssdOptions(&viewport, &options) == 0;
+            _rayOptions = options;
+            return true;
         }
 
         if (!Resolve(FeatureSuperResolution, "slDLSSSetOptions", ref _setDlssOptions))
@@ -674,14 +662,40 @@ public sealed unsafe class Streamline : IDisposable
         uint inputTag = neural ? TagNeuralInputColor : TagScalingInputColor;
         uint outputTag = neural ? TagNeuralOutputColor : TagScalingOutputColor;
 
-        SlResourceTag* tags = stackalloc SlResourceTag[4];
+        SlResourceTag* tags = stackalloc SlResourceTag[7];
 
         tags[0] = Tag(&colour, inputTag, frame.Colour);
         tags[1] = Tag(&output, outputTag, frame.Output);
         tags[2] = Tag(&depth, TagDepth, frame.Depth);
         tags[3] = Tag(&motion, TagMotionVectors, frame.Motion);
 
-        if (_setTagForFrame(token, &viewport, tags, 4, (void*)commandList) != 0)
+        uint count = 4;
+        SlResource diffuse, specular, normals;
+        if (rayReconstruction && _denoiser == FeatureRayReconstruction)
+        {
+            if (!frame.HasMaterialGuides || frame.Camera is not { } camera ||
+                _setDlssdOptions == null || !Matrix4x4.Invert(camera.View, out Matrix4x4 inverseView))
+            {
+                return false;
+            }
+
+            SlDlssdOptions options = _rayOptions;
+            Copy(camera.View, options.WorldToCameraView);
+            Copy(inverseView, options.CameraViewToWorld);
+            if (_setDlssdOptions(&viewport, &options) != 0)
+            {
+                return false;
+            }
+
+            diffuse = Describe(frame.DiffuseAlbedo);
+            specular = Describe(frame.SpecularAlbedo);
+            normals = Describe(frame.NormalRoughness);
+            tags[count++] = Tag(&diffuse, TagAlbedo, frame.DiffuseAlbedo);
+            tags[count++] = Tag(&specular, TagSpecularAlbedo, frame.SpecularAlbedo);
+            tags[count++] = Tag(&normals, TagNormalRoughness, frame.NormalRoughness);
+        }
+
+        if (_setTagForFrame(token, &viewport, tags, count, (void*)commandList) != 0)
         {
             return false;
         }
@@ -1195,18 +1209,13 @@ public sealed unsafe class Streamline : IDisposable
         _ => 4,
     };
 
-    private bool Start(string directory, bool frameGeneration, bool rayReconstruction)
+    private bool Start(string directory, bool frameGeneration, bool rayReconstruction, bool neuralRendering)
     {
         List<uint> features = [FeatureSuperResolution];
 
-        if (rayReconstruction)
+        if (rayReconstruction || neuralRendering)
         {
-            // Both, because which one the player installed is not known until Streamline has
-            // been asked, and what to load cannot be changed afterwards. Naming a feature
-            // whose plugin is not there is not an error: it fails to load and says so when
-            // its requirements are asked for.
-            features.Add(FeatureNeuralRendering);
-            features.Add(FeatureRayReconstruction);
+            features.Add(rayReconstruction ? FeatureRayReconstruction : FeatureNeuralRendering);
         }
 
         if (frameGeneration)
@@ -1324,14 +1333,12 @@ public sealed unsafe class Streamline : IDisposable
     }
 
     /// <summary>
-    /// Says that neither denoising plugin loaded, and what to do about it.
+    /// Reports an unavailable DLSSD plugin.
     /// </summary>
     private void Note()
     {
         RayReconstructionNote =
-            "neither denoising plugin would load; check that sl.dlss_nr.dll and " +
-            "nvngx_dlssnr.dll are both beside the other Streamline files, and that the " +
-            "graphics driver is 570 or newer";
+            "check sl.dlss_d.dll and nvngx_dlssd.dll beside the other Streamline files";
 
         Log.Info("DLSS: ray reconstruction is not available (" + RayReconstructionNote + ").");
     }

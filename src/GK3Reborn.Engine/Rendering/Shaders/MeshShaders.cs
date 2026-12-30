@@ -243,6 +243,12 @@ public static class MeshShaders
         layout(location = 3) out vec4 outDirect;
         #endif
 
+        #ifdef DLSS_RR_GUIDES
+        layout(location = 4) out vec4 rrDiffuse;
+        layout(location = 5) out vec4 rrSpecular;
+        layout(location = 6) out vec4 rrNormalRoughness;
+        #endif
+
         // The rig, and which of it reaches where.
         //
         // Storage buffers rather than uniform blocks, and that is the whole of why there is
@@ -1554,6 +1560,19 @@ public static class MeshShaders
                 ? 1.0
                 : surface.roughness;
 
+            #ifdef DLSS_RR_GUIDES
+            // Linear, unlit material values at the same sample as depth and motion.
+            // The engine encodes a model bit in the sign of normal.w. Never give that
+            // negative roughness to the reconstruction network.
+            vec3 diffuseGuide = surface.albedo * (1.0 - surface.metalness);
+            float NoV = clamp(dot(normal, toEye), 0.0, 1.0);
+            vec3 specularGuide = mix(surface.f0, Fresnel(NoV, surface.f0),
+                                     1.0 - surface.roughness) * surface.sheen;
+            rrDiffuse = vec4(clamp(diffuseGuide, 0.0, 1.0), 1.0);
+            rrSpecular = vec4(clamp(specularGuide, 0.0, 1.0), 1.0);
+            rrNormalRoughness = vec4(normalize(normal), clamp(abs(reported), 0.0, 1.0));
+            #endif
+
             // A stain on the room rather than a part of it: the shadow under a parked
             // moped, the blood on ARM's floor, the dark glass in LHE's windows. Drawn last,
             // writing no depth, and blended into every target as `destination * source` --
@@ -1570,6 +1589,12 @@ public static class MeshShaders
                 outColor = vec4(albedo, 1.0);
                 outNormalTarget = vec4(1.0);
                 outMotion = vec2(1.0);
+                #ifdef DLSS_RR_GUIDES
+                // Modulated decals darken the base colour only.
+                rrDiffuse = vec4(albedo, 1.0);
+                rrSpecular = vec4(1.0);
+                rrNormalRoughness = vec4(1.0);
+                #endif
 
                 #ifdef RAY_TRACING
                 outDirect = vec4(1.0);
@@ -1770,12 +1795,18 @@ public static class MeshShaders
     /// <summary>Builds a stage's source.</summary>
     /// <param name="fragment">True for the fragment stage, false for the vertex stage.</param>
     /// <param name="rayTracing">Whether the ray-tracing paths are compiled in.</param>
+    /// <param name="reconstruction">Emit additional material targets for the RR pass.</param>
     /// <returns>Complete GLSL.</returns>
-    public static string Compose(bool fragment, bool rayTracing)
+    public static string Compose(bool fragment, bool rayTracing, bool reconstruction = false)
     {
         string header = rayTracing
             ? "#version 460\n#extension GL_EXT_ray_query : require\n#define RAY_TRACING 1\n"
             : "#version 460\n";
+
+        if (fragment && rayTracing && reconstruction)
+        {
+            header += "#define DLSS_RR_GUIDES 1\n";
+        }
 
         return header + Common + "\n" + (fragment ? Fragment : Vertex);
     }

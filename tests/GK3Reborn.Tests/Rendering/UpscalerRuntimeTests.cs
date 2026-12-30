@@ -95,6 +95,24 @@ public sealed class UpscalerRuntimeTests : IDisposable
     }
 
     [Fact]
+    public void Ray_reconstruction_and_neural_uplift_are_separate_networks()
+    {
+        Put("sl.dlss_d.dll", "nvngx_dlssd.dll");
+        UpscalerRuntimes found = UpscalerRuntimes.Find(_directory);
+        Assert.True(found.DlssRayReconstruction.Present);
+        Assert.False(found.NeuralRendering.Present);
+    }
+
+    [Fact]
+    public void Neural_uplift_alone_does_not_make_ray_reconstruction_available()
+    {
+        Put("sl.dlss_nr.dll", "nvngx_dlssnr.dll");
+        UpscalerRuntimes found = UpscalerRuntimes.Find(_directory);
+        Assert.False(found.DlssRayReconstruction.Present);
+        Assert.True(found.NeuralRendering.Present);
+    }
+
+    [Fact]
     public void A_file_can_be_found_by_name_for_whoever_has_to_open_it()
     {
         Put(UpscalerRuntimes.FidelityFx);

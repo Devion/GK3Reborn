@@ -71,6 +71,7 @@ public sealed unsafe class D3D12MeshPass : IDisposable
     /// <param name="colorFormats">What the colour targets hold, the picture first.</param>
     /// <param name="depthFormat">What the depth target holds.</param>
     /// <param name="rayTracing">Whether to compile the ray-tracing paths in.</param>
+    /// <param name="reconstruction">Write the three DLSS ray reconstruction guides.</param>
     /// <returns>The pass.</returns>
     /// <exception cref="D3D12Exception">The pipeline could not be created.</exception>
     public static D3D12MeshPass Create(
@@ -78,7 +79,7 @@ public sealed unsafe class D3D12MeshPass : IDisposable
         ShaderCompiler compiler,
         IReadOnlyList<Format> colorFormats,
         Format depthFormat,
-        bool rayTracing)
+        bool rayTracing, bool reconstruction = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(compiler);
@@ -115,8 +116,8 @@ public sealed unsafe class D3D12MeshPass : IDisposable
                 context.Device,
                 compiler,
                 MeshShaders.Compose(fragment: false, rayTracing),
-                MeshShaders.Compose(fragment: true, rayTracing),
-                rayTracing ? "mesh.rt" : "mesh",
+                MeshShaders.Compose(fragment: true, rayTracing, reconstruction),
+                reconstruction ? "mesh.rt.rr" : rayTracing ? "mesh.rt" : "mesh",
                 MeshLayout.For(rayTracing),
                 colorFormats,
                 depthFormat,
